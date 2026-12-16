@@ -1,6 +1,7 @@
 import asyncio
 import random
 import time
+import warnings
 
 import grpc.aio._call
 import numpy as np
@@ -486,7 +487,13 @@ async def test_async_auth():
         call_num += 1
         return token
 
-    client = AsyncQdrantClient(timeout=3, auth_token_provider=async_auth_token_provider)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        client = AsyncQdrantClient(timeout=3, auth_token_provider=async_auth_token_provider)
+        await asyncio.sleep(0.5)  # the version check is sent from a thread
+    # the check can't await the provider's token, it's sent without it
+    assert not any("Failed to obtain server version" in str(w.message) for w in caught)
+
     await client.get_collections()
     assert token == "token_0"
 
@@ -559,6 +566,69 @@ async def test_async_auth():
 
     await client.get_collections()
     assert sync_token == "token_2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefer_grpc", [False, True])
+async def test_auth_token_provider_upload(prefer_grpc):
+    """Check that upload_points authenticates with the token provider."""
+    call_num = 0
+
+    def auth_token_provider():
+        nonlocal call_num
+        call_num += 1
+        return f"token_{call_num}"
+
+    client = AsyncQdrantClient(
+        prefer_grpc=prefer_grpc,
+        timeout=3,
+        check_compatibility=False,
+        auth_token_provider=auth_token_provider,
+    )
+    if await client.collection_exists(COLLECTION_NAME):
+        await client.delete_collection(COLLECTION_NAME)
+    await client.create_collection(
+        COLLECTION_NAME,
+        vectors_config=models.VectorParams(size=DIM, distance=models.Distance.DOT),
+    )
+
+    calls_before = call_num
+    client.upload_points(
+        COLLECTION_NAME,
+        points=[
+            models.PointStruct(id=idx, vector=np.random.rand(DIM).tolist()) for idx in range(10)
+        ],
+        wait=True,
+    )
+    assert call_num > calls_before
+
+    await client.delete_collection(COLLECTION_NAME)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefer_grpc", [False, True])
+async def test_async_auth_token_provider_upload(prefer_grpc):
+    """Check that uploads reject an async token provider before sending any batch."""
+    call_num = 0
+
+    async def auth_token_provider():
+        nonlocal call_num
+        call_num += 1
+        return f"token_{call_num}"
+
+    client = AsyncQdrantClient(
+        prefer_grpc=prefer_grpc,
+        timeout=3,
+        check_compatibility=False,
+        auth_token_provider=auth_token_provider,
+    )
+    with pytest.raises(ValueError, match="require a synchronous auth_token_provider"):
+        client.upload_points(
+            COLLECTION_NAME, points=[models.PointStruct(id=0, vector=np.random.rand(DIM).tolist())]
+        )
+    with pytest.raises(ValueError, match="require a synchronous auth_token_provider"):
+        client.upload_collection(COLLECTION_NAME, vectors=np.random.rand(2, DIM), ids=[0, 1])
+    assert call_num == 0
 
 
 @pytest.mark.asyncio

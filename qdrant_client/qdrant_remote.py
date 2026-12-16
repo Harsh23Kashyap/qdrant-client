@@ -1,6 +1,9 @@
 import importlib.metadata
+import inspect
+import ipaddress
 import math
 import platform
+import sys
 from multiprocessing import get_all_start_methods
 from threading import Thread
 
@@ -22,10 +25,15 @@ from urllib.parse import urljoin
 
 from qdrant_client.common.client_warnings import show_warning, show_warning_once
 from qdrant_client import grpc as grpc
-from qdrant_client._pydantic_compat import construct
+from qdrant_client._pydantic_compat import construct, model_copy
 from qdrant_client.auth import BearerAuth
 from qdrant_client.client_base import QdrantBase
-from qdrant_client.common.version_check import is_compatible, get_server_version
+from qdrant_client.common.validation import validate_batch_lengths
+from qdrant_client.common.version_check import (
+    CHECK_CLIENT_OPTIONS,
+    is_compatible,
+    get_server_version,
+)
 from qdrant_client.connection import get_channel
 from qdrant_client.conversions import common_types as types
 from qdrant_client.conversions.common_types import get_args_subscribed
@@ -118,6 +126,12 @@ class QdrantRemote(QdrantBase):
                 raise ValueError(f"Unknown scheme: {self._scheme}")
         else:
             self._host = host or "localhost"
+            try:
+                if ipaddress.ip_address(self._host).version == 6:
+                    # an IPv6 address has to be enclosed in brackets to be followed by a port
+                    self._host = f"[{self._host}]"
+            except ValueError:  # a host name or an already bracketed address
+                pass
             self._port = port
 
         _timeout = (
@@ -160,16 +174,20 @@ class QdrantRemote(QdrantBase):
                 )
 
             # http2 = True
-            if (
-                any([header_name == "api-key" for header_name, _ in self._grpc_headers])
-                or "api-key" in self._rest_headers
-            ):
+            if any(header_name.lower() == "api-key" for header_name in self._rest_headers):
                 show_warning_once(
                     message="`api-key` has been passed in `headers`, but it will be overridden with `api_key` "
                     "parameter value",
                     category=UserWarning,
                     stacklevel=4,
                 )
+            # header names are case-insensitive, and the server reads the first api-key value
+            self._rest_headers = {
+                key: value for key, value in self._rest_headers.items() if key.lower() != "api-key"
+            }
+            self._grpc_headers = [
+                (key, value) for key, value in self._grpc_headers if key.lower() != "api-key"
+            ]
             self._rest_headers["api-key"] = api_key
             self._grpc_headers.append(("api-key", api_key))
 
@@ -261,17 +279,24 @@ class QdrantRemote(QdrantBase):
                     self._rest_headers,
                     self._rest_args.get("auth"),
                     self._timeout,
+                    {k: v for k, v in self._rest_args.items() if k in CHECK_CLIENT_OPTIONS},
                 ),
                 daemon=True,
             ).start()
 
     @staticmethod
     def _check_compatibility(
-        rest_uri: str, rest_headers: dict[str, Any], auth: Any, timeout: int
+        rest_uri: str,
+        rest_headers: dict[str, Any],
+        auth: Any,
+        timeout: int,
+        client_options: dict[str, Any],
     ) -> None:
         try:
             client_version = importlib.metadata.version("qdrant-client")
-            server_version = get_server_version(rest_uri, rest_headers, auth, timeout)
+            server_version = get_server_version(
+                rest_uri, rest_headers, auth, timeout, **client_options
+            )
 
             if not server_version:
                 show_warning(
@@ -333,6 +358,11 @@ class QdrantRemote(QdrantBase):
             parse_result.path,
         )
         return scheme, host, port, prefix
+
+    @staticmethod
+    def _normalize_selector(selector: Any) -> Any:
+        """Accept a tuple of names where the REST models declare a list of names"""
+        return list(selector) if isinstance(selector, tuple) else selector
 
     def _get_grpc_pool_size(self) -> int:
         """
@@ -489,8 +519,8 @@ class QdrantRemote(QdrantBase):
         search_params: types.SearchParams | None = None,
         limit: int = 10,
         offset: int | None = None,
-        with_payload: bool | Sequence[str] | types.PayloadSelector = True,
-        with_vectors: bool | Sequence[str] = False,
+        with_payload: types.WithPayloadInterface = True,
+        with_vectors: types.WithVector = False,
         score_threshold: float | None = None,
         lookup_from: types.LookupLocation | None = None,
         consistency: types.ReadConsistency | None = None,
@@ -498,6 +528,9 @@ class QdrantRemote(QdrantBase):
         timeout: int | None = None,
         **kwargs: Any,
     ) -> types.QueryResponse:
+        with_payload = self._normalize_selector(with_payload)
+        with_vectors = self._normalize_selector(with_vectors)
+
         if self._prefer_grpc:
             if query is not None:
                 query = RestToGrpc.convert_query(query)
@@ -662,8 +695,8 @@ class QdrantRemote(QdrantBase):
         search_params: types.SearchParams | None = None,
         limit: int = 10,
         group_size: int = 3,
-        with_payload: bool | Sequence[str] | types.PayloadSelector = True,
-        with_vectors: bool | Sequence[str] = False,
+        with_payload: types.WithPayloadInterface = True,
+        with_vectors: types.WithVector = False,
         score_threshold: float | None = None,
         with_lookup: types.WithLookupInterface | None = None,
         lookup_from: types.LookupLocation | None = None,
@@ -672,6 +705,9 @@ class QdrantRemote(QdrantBase):
         timeout: int | None = None,
         **kwargs: Any,
     ) -> types.GroupsResult:
+        with_payload = self._normalize_selector(with_payload)
+        with_vectors = self._normalize_selector(with_vectors)
+
         if self._prefer_grpc:
             if query is not None:
                 query = RestToGrpc.convert_query(query)
@@ -893,13 +929,16 @@ class QdrantRemote(QdrantBase):
         limit: int = 10,
         order_by: types.OrderBy | None = None,
         offset: types.PointId | None = None,
-        with_payload: bool | Sequence[str] | types.PayloadSelector = True,
-        with_vectors: bool | Sequence[str] = False,
+        with_payload: types.WithPayloadInterface = True,
+        with_vectors: types.WithVector = False,
         consistency: types.ReadConsistency | None = None,
         shard_key_selector: types.ShardKeySelector | None = None,
         timeout: int | None = None,
         **kwargs: Any,
     ) -> tuple[list[types.Record], types.PointId | None]:
+        with_payload = self._normalize_selector(with_payload)
+        with_vectors = self._normalize_selector(with_vectors)
+
         if self._prefer_grpc:
             if isinstance(offset, get_args_subscribed(models.ExtendedPointId)):
                 offset = RestToGrpc.convert_extended_point_id(offset)
@@ -1098,6 +1137,7 @@ class QdrantRemote(QdrantBase):
     ) -> types.UpdateResult:
         if self._prefer_grpc:
             if isinstance(points, models.Batch):
+                validate_batch_lengths(points)
                 vectors_batch: list[grpc.Vectors] = RestToGrpc.convert_batch_vector_struct(
                     points.vectors, len(points.ids)
                 )
@@ -1146,7 +1186,7 @@ class QdrantRemote(QdrantBase):
                     timeout=timeout,
                     update_mode=update_mode,
                 ),
-                timeout=self._timeout,
+                timeout=timeout if timeout is not None else self._timeout,
             ).result
 
             assert grpc_result is not None, "Upsert returned None result"
@@ -1223,7 +1263,7 @@ class QdrantRemote(QdrantBase):
                     update_filter=update_filter,
                     timeout=timeout,
                 ),
-                timeout=self._timeout,
+                timeout=timeout if timeout is not None else self._timeout,
             ).result
             assert grpc_result is not None, "Upsert returned None result"
             return GrpcToRest.convert_update_result(grpc_result)
@@ -1278,7 +1318,7 @@ class QdrantRemote(QdrantBase):
                     shard_key_selector=shard_key_selector,
                     timeout=timeout,
                 ),
-                timeout=self._timeout,
+                timeout=timeout if timeout is not None else self._timeout,
             ).result
 
             assert grpc_result is not None, "Delete vectors returned None result"
@@ -1304,13 +1344,16 @@ class QdrantRemote(QdrantBase):
         self,
         collection_name: str,
         ids: Sequence[types.PointId],
-        with_payload: bool | Sequence[str] | types.PayloadSelector = True,
-        with_vectors: bool | Sequence[str] = False,
+        with_payload: types.WithPayloadInterface = True,
+        with_vectors: types.WithVector = False,
         consistency: types.ReadConsistency | None = None,
         shard_key_selector: types.ShardKeySelector | None = None,
         timeout: int | None = None,
         **kwargs: Any,
     ) -> list[types.Record]:
+        with_payload = self._normalize_selector(with_payload)
+        with_vectors = self._normalize_selector(with_vectors)
+
         if self._prefer_grpc:
             if isinstance(with_payload, get_args_subscribed(models.WithPayloadInterface)):
                 with_payload = RestToGrpc.convert_with_payload_interface(with_payload)
@@ -1427,9 +1470,9 @@ class QdrantRemote(QdrantBase):
             points_selector.shard_key = shard_key_selector
         elif isinstance(points, get_args(models.PointsSelector)):
             points_selector = points
-            points_selector.shard_key = (
-                shard_key_selector if shard_key_selector is not None else points_selector.shard_key
-            )
+            if shard_key_selector is not None:
+                # shallow copy: the selector belongs to the caller and might be reused
+                points_selector = model_copy(points, update={"shard_key": shard_key_selector})
         elif isinstance(points, models.Filter):
             points_selector = construct(
                 models.FilterSelector, filter=points, shard_key=shard_key_selector
@@ -1527,7 +1570,7 @@ class QdrantRemote(QdrantBase):
                         shard_key_selector=shard_key_selector,
                         timeout=timeout,
                     ),
-                    timeout=self._timeout,
+                    timeout=timeout if timeout is not None else self._timeout,
                 ).result
             )
         else:
@@ -1580,7 +1623,7 @@ class QdrantRemote(QdrantBase):
                         key=key,
                         timeout=timeout,
                     ),
-                    timeout=self._timeout,
+                    timeout=timeout if timeout is not None else self._timeout,
                 ).result
             )
         else:
@@ -1635,7 +1678,7 @@ class QdrantRemote(QdrantBase):
                         shard_key_selector=shard_key_selector,
                         timeout=timeout,
                     ),
-                    timeout=self._timeout,
+                    timeout=timeout if timeout is not None else self._timeout,
                 ).result
             )
         else:
@@ -1688,7 +1731,7 @@ class QdrantRemote(QdrantBase):
                         shard_key_selector=shard_key_selector,
                         timeout=timeout,
                     ),
-                    timeout=self._timeout,
+                    timeout=timeout if timeout is not None else self._timeout,
                 ).result
             )
         else:
@@ -1742,7 +1785,7 @@ class QdrantRemote(QdrantBase):
                         shard_key_selector=shard_key_selector,
                         timeout=timeout,
                     ),
-                    timeout=self._timeout,
+                    timeout=timeout if timeout is not None else self._timeout,
                 ).result
             )
         else:
@@ -1786,7 +1829,7 @@ class QdrantRemote(QdrantBase):
                         ordering=ordering,
                         timeout=timeout,
                     ),
-                    timeout=self._timeout,
+                    timeout=timeout if timeout is not None else self._timeout,
                 ).result
             ]
         else:
@@ -2045,6 +2088,7 @@ class QdrantRemote(QdrantBase):
         strict_mode_config: types.StrictModeConfig | None = None,
         metadata: types.Payload | None = None,
         payload: types.PayloadStorageParams | None = None,
+        id_tracker: types.IdTrackerParams | None = None,
         **kwargs: Any,
     ) -> bool:
         if self._prefer_grpc:
@@ -2083,6 +2127,9 @@ class QdrantRemote(QdrantBase):
             if isinstance(payload, models.PayloadStorageParams):
                 payload = RestToGrpc.convert_payload_storage_params(payload)
 
+            if isinstance(id_tracker, models.IdTrackerParams):
+                id_tracker = RestToGrpc.convert_id_tracker_params(id_tracker)
+
             create_collection = grpc.CreateCollection(
                 collection_name=collection_name,
                 hnsw_config=hnsw_config,
@@ -2100,8 +2147,11 @@ class QdrantRemote(QdrantBase):
                 strict_mode_config=strict_mode_config,
                 metadata=metadata,
                 payload=payload,
+                id_tracker=id_tracker,
             )
-            return self.grpc_collections.Create(create_collection, timeout=self._timeout).result
+            return self.grpc_collections.Create(
+                create_collection, timeout=timeout if timeout is not None else self._timeout
+            ).result
 
         if isinstance(hnsw_config, grpc.HnswConfigDiff):
             hnsw_config = GrpcToRest.convert_hnsw_config_diff(hnsw_config)
@@ -2130,6 +2180,7 @@ class QdrantRemote(QdrantBase):
             strict_mode_config=strict_mode_config,
             metadata=metadata,
             payload=payload,
+            id_tracker=id_tracker,
         )
 
         result: bool | None = self.http.collections_api.create_collection(
@@ -2159,6 +2210,7 @@ class QdrantRemote(QdrantBase):
         strict_mode_config: types.StrictModeConfig | None = None,
         metadata: types.Payload | None = None,
         payload: types.PayloadStorageParams | None = None,
+        id_tracker: types.IdTrackerParams | None = None,
         **kwargs: Any,
     ) -> bool:
         self.delete_collection(collection_name, timeout=timeout)
@@ -2180,6 +2232,7 @@ class QdrantRemote(QdrantBase):
             strict_mode_config=strict_mode_config,
             metadata=metadata,
             payload=payload,
+            id_tracker=id_tracker,
         )
 
     @property
@@ -2201,6 +2254,20 @@ class QdrantRemote(QdrantBase):
         update_filter: types.Filter | None = None,
         update_mode: types.UpdateMode | None = None,
     ) -> None:
+        if max_retries < 0:
+            raise ValueError(f"max_retries value {max_retries} is invalid. Must be 0 or larger.")
+
+        # Catches `async def` providers. Others, like a lambda returning a coroutine or an object
+        # with `async def __call__`, are rejected by the uploader once a batch is sent
+        if self._auth_token_provider is not None and inspect.iscoroutinefunction(
+            self._auth_token_provider
+        ):
+            raise ValueError(
+                "upload_points and upload_collection send batches synchronously and require a "
+                "synchronous auth_token_provider. To upload with an async provider, use "
+                "AsyncQdrantClient.upsert."
+            )
+
         if method is not None:
             if method in get_all_start_methods():
                 start_method = method
@@ -2208,6 +2275,13 @@ class QdrantRemote(QdrantBase):
                 raise ValueError(
                     f"Start methods {method} is not available, available methods: {get_all_start_methods()}"
                 )
+        elif sys.platform == "darwin":
+            # On macOS, a worker forked from a process that has ever run a thread aborts when it
+            # initializes an Objective-C class, as httpx's system proxy lookup does. Since
+            # Python 3.15 the forkserver imports the main script, so one thread started by its
+            # imports (`import grpc` starts one) crashes every worker. spawn is also CPython's
+            # default start method on macOS.
+            start_method = "spawn"
         else:
             start_method = "forkserver" if "forkserver" in get_all_start_methods() else "spawn"
 
@@ -2222,6 +2296,8 @@ class QdrantRemote(QdrantBase):
                 "wait": wait,
                 "shard_key_selector": shard_key_selector,
                 "options": self._grpc_options,
+                "compression": self._grpc_compression,
+                "auth_token_provider": self._auth_token_provider,
                 "timeout": self._timeout,
                 "update_filter": update_filter,
                 "update_mode": update_mode,
@@ -2358,6 +2434,12 @@ class QdrantRemote(QdrantBase):
                 index_params = getattr(field_index_params, name)
                 if isinstance(index_params, grpc.TextIndexParams):
                     field_schema = grpc.FieldType.FieldTypeText
+                    if index_params.tokenizer == grpc.TokenizerType.Unknown:
+                        # an unset tokenizer is rejected over grpc, while REST defaults it to word
+                        field_index_params = grpc.PayloadIndexParams(
+                            text_index_params=index_params
+                        )
+                        field_index_params.text_index_params.tokenizer = grpc.TokenizerType.Word
 
                 if isinstance(index_params, grpc.IntegerIndexParams):
                     field_schema = grpc.FieldType.FieldTypeInteger
@@ -2380,6 +2462,9 @@ class QdrantRemote(QdrantBase):
                 if isinstance(index_params, grpc.UuidIndexParams):
                     field_schema = grpc.FieldType.FieldTypeUuid
 
+            if isinstance(ordering, models.WriteOrdering):
+                ordering = RestToGrpc.convert_write_ordering(ordering)
+
             request = grpc.CreateFieldIndexCollection(
                 collection_name=collection_name,
                 field_name=field_name,
@@ -2390,7 +2475,9 @@ class QdrantRemote(QdrantBase):
                 timeout=timeout,
             )
             return GrpcToRest.convert_update_result(
-                self.grpc_points.CreateFieldIndex(request, timeout=self._timeout).result
+                self.grpc_points.CreateFieldIndex(
+                    request, timeout=timeout if timeout is not None else self._timeout
+                ).result
             )
 
         if isinstance(field_schema, int):  # type(grpc.PayloadSchemaType) == int
@@ -2421,6 +2508,9 @@ class QdrantRemote(QdrantBase):
         **kwargs: Any,
     ) -> types.UpdateResult:
         if self._prefer_grpc:
+            if isinstance(ordering, models.WriteOrdering):
+                ordering = RestToGrpc.convert_write_ordering(ordering)
+
             request = grpc.DeleteFieldIndexCollection(
                 collection_name=collection_name,
                 field_name=field_name,
@@ -2429,7 +2519,9 @@ class QdrantRemote(QdrantBase):
                 timeout=timeout,
             )
             return GrpcToRest.convert_update_result(
-                self.grpc_points.DeleteFieldIndex(request, timeout=self._timeout).result
+                self.grpc_points.DeleteFieldIndex(
+                    request, timeout=timeout if timeout is not None else self._timeout
+                ).result
             )
 
         result: types.UpdateResult | None = self.openapi_client.indexes_api.delete_field_index(
@@ -2500,7 +2592,9 @@ class QdrantRemote(QdrantBase):
                 ordering=grpc_ordering,
             )
             return GrpcToRest.convert_update_result(
-                self.grpc_points.CreateVectorName(request, timeout=self._timeout).result
+                self.grpc_points.CreateVectorName(
+                    request, timeout=timeout if timeout is not None else self._timeout
+                ).result
             )
 
         result: types.UpdateResult | None = self.http.collections_api.create_vector_name(
@@ -2537,7 +2631,9 @@ class QdrantRemote(QdrantBase):
                 ordering=grpc_ordering,
             )
             return GrpcToRest.convert_update_result(
-                self.grpc_points.DeleteVectorName(request, timeout=self._timeout).result
+                self.grpc_points.DeleteVectorName(
+                    request, timeout=timeout if timeout is not None else self._timeout
+                ).result
             )
 
         result: types.UpdateResult | None = self.openapi_client.collections_api.delete_vector_name(
@@ -2569,10 +2665,13 @@ class QdrantRemote(QdrantBase):
         self, collection_name: str, wait: bool = True, **kwargs: Any
     ) -> types.SnapshotDescription | None:
         if self._prefer_grpc:
-            snapshot = self.grpc_snapshots.Create(
-                grpc.CreateSnapshotRequest(collection_name=collection_name), timeout=self._timeout
-            ).snapshot_description
-            return GrpcToRest.convert_snapshot_description(snapshot)
+            response = self.grpc_snapshots.Create(
+                grpc.CreateSnapshotRequest(collection_name=collection_name, wait=wait),
+                timeout=self._timeout,
+            )
+            if not response.HasField("snapshot_description"):  # wait=False
+                return None
+            return GrpcToRest.convert_snapshot_description(response.snapshot_description)
 
         return self.openapi_client.snapshots_api.create_snapshot(
             collection_name=collection_name, wait=wait
@@ -2584,11 +2683,11 @@ class QdrantRemote(QdrantBase):
         if self._prefer_grpc:
             self.grpc_snapshots.Delete(
                 grpc.DeleteSnapshotRequest(
-                    collection_name=collection_name, snapshot_name=snapshot_name
+                    collection_name=collection_name, snapshot_name=snapshot_name, wait=wait
                 ),
                 timeout=self._timeout,
             )
-            return True
+            return True if wait else None  # same as REST, which has no result with wait=False
 
         return self.openapi_client.snapshots_api.delete_snapshot(
             collection_name=collection_name,
@@ -2608,12 +2707,16 @@ class QdrantRemote(QdrantBase):
         assert snapshots is not None, "List full snapshots API returned None result"
         return snapshots
 
-    def create_full_snapshot(self, wait: bool = True, **kwargs: Any) -> types.SnapshotDescription:
+    def create_full_snapshot(
+        self, wait: bool = True, **kwargs: Any
+    ) -> types.SnapshotDescription | None:
         if self._prefer_grpc:
-            snapshot_description = self.grpc_snapshots.CreateFull(
-                grpc.CreateFullSnapshotRequest(), timeout=self._timeout
-            ).snapshot_description
-            return GrpcToRest.convert_snapshot_description(snapshot_description)
+            response = self.grpc_snapshots.CreateFull(
+                grpc.CreateFullSnapshotRequest(wait=wait), timeout=self._timeout
+            )
+            if not response.HasField("snapshot_description"):  # wait=False
+                return None
+            return GrpcToRest.convert_snapshot_description(response.snapshot_description)
 
         return self.openapi_client.snapshots_api.create_full_snapshot(wait=wait).result
 
@@ -2622,10 +2725,10 @@ class QdrantRemote(QdrantBase):
     ) -> bool | None:
         if self._prefer_grpc:
             self.grpc_snapshots.DeleteFull(
-                grpc.DeleteFullSnapshotRequest(snapshot_name=snapshot_name),
+                grpc.DeleteFullSnapshotRequest(snapshot_name=snapshot_name, wait=wait),
                 timeout=self._timeout,
             )
-            return True
+            return True if wait else None  # same as REST, which has no result with wait=False
 
         return self.openapi_client.snapshots_api.delete_full_snapshot(
             snapshot_name=snapshot_name, wait=wait
@@ -2885,11 +2988,18 @@ class QdrantRemote(QdrantBase):
         self,
         collection_name: str,
         completed_limit: int | None = None,
+        with_: types.OptimizationsWith | Sequence[types.OptimizationsWith] | None = None,
         **kwargs: Any,
     ) -> types.OptimizationsResponse:
+        # Server ignores `completed_limit` unless `completed` is requested in `with`
+        with_fields = [with_] if isinstance(with_, str) else list(with_ or [])
+        if completed_limit is not None and "completed" not in with_fields:
+            with_fields.append("completed")
+
         # No gRPC endpoint for optimizations
         result = self.http.collections_api.get_optimizations(
             collection_name=collection_name,
+            _with=",".join(with_fields) if with_fields else None,
             completed_limit=completed_limit,
         ).result
         assert result is not None, "Get optimizations returned None"
